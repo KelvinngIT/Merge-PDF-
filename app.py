@@ -6,6 +6,7 @@ import random
 import string
 import io
 import zipfile
+from typing import List, Dict, Optional
 
 # Optional dependencies
 try:
@@ -21,6 +22,15 @@ try:
     PIL_AVAILABLE = True
 except ImportError:
     PIL_AVAILABLE = False
+
+try:
+    import pandas as pd
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
+    from openpyxl.utils.dataframe import dataframe_to_rows
+    PANDAS_AVAILABLE = True
+except ImportError:
+    PANDAS_AVAILABLE = False
 
 # ======================
 # Page Config
@@ -181,7 +191,7 @@ def preview_and_edit_pdf(pdf_bytes: bytes, key: str = "pdf_edit", max_pages: int
         import pypdfium2 as pdfium
         from PIL import Image
     except ImportError as e:
-        st.error(f"Missing package: {e}")
+        st.error(f"Missing package: {e reg}")
         st.code("pip install pypdfium2 Pillow")
         return None
     try:
@@ -296,14 +306,7 @@ def add_overlay_to_pdf(pdf_bytes: bytes, pages_to_modify: list, overlay_reader):
     buffer.seek(0)
     return buffer.getvalue()
 
-# ======================
-# NEW: PDF to Images Function
-# ======================
 def pdf_to_images(pdf_bytes: bytes, dpi: int = 150, image_format: str = "PNG"):
-    """
-    Convert PDF pages to images.
-    Returns a list of dicts containing page number, image bytes, PIL image and extension.
-    """
     try:
         import pypdfium2 as pdfium
     except ImportError:
@@ -338,6 +341,226 @@ def pdf_to_images(pdf_bytes: bytes, dpi: int = 150, image_format: str = "PNG"):
     return results
 
 # ======================
+# NEW: Bank Statement helpers
+# ======================
+def extract_text_from_pdf(pdf_bytes: bytes, force_ocr: bool = False, ocr_lang: str = "eng") -> str:
+    """Extract text from PDF. Falls back to OCR when needed."""
+    if force_ocr or not has_extractable_text(pdf_bytes):
+        try:
+            import pypdfium2 as pdfium
+            import pytesseract
+            pdf = pdfium.PdfDocument(pdf_bytes)
+            pages_text = []
+            for i in range(len(pdf)):
+                page = pdf[i]
+                bitmap = page.render(scale=2.0)
+                pil_image = bitmap.to_pil()
+                text = pytesseract.image_to_string(pil_image, lang=ocr_lang)
+                pages_text.append(f"--- Page {i + 1} ---\n{text.strip()}")
+            return "\n\n".join(pages_text)
+        except Exception as e:
+            raise RuntimeError(f"OCR failed: {e}")
+    else:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages_text = []
+        for i, page in enumerate(reader.pages):
+            text = page.extract_text() or ""
+            pages_text.append(f"--- Page {i + 1} ---\n{text.strip()}")
+        return "\n\n".join(pages_text)
+
+def parse_amount(s: str) -> Optional[float]:
+    """Clean and convert amount string to float. Returns None if not a number."""
+    if not s:
+        return None
+    s = s.strip().replace(",", "").replace(" ", "")
+    # remove currency symbols
+    s = re.sub(r"[^\d.\-]", "", s)
+    try:
+        return float(s) if s else None
+    except ValueError:
+        return None
+
+def try_parse_bank_statement(text: str) -> List[Dict]:
+    """
+    Heuristic parser for common bank statement layouts.
+    Looks for lines that contain a date + description + amounts.
+    This is intentionally conservative – user can edit the result.
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    transactions = []
+
+    # Common date patterns
+    date_patterns = [
+        r"(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})",          # 01/12/2024 or 01-12-24
+        r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})",            # 01 Dec 2024
+        r"(\d{4}[/\-\.]\d{1,2}[/\-\.]\d{1,2})",            # 2024-12-01
+    ]
+    date_re = re.compile("|".join(date_patterns))
+
+    # Amount pattern (numbers with optional comma/decimal)
+    amount_re = re.compile(r"[-+]?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+\.\d{1,2}")
+
+    for line in lines:
+        # Skip obvious headers / footers
+        lower = line.lower()
+        if any(kw in lower for kw in ["opening balance", "closing balance", "page ", "statement period",
+                                      "account number", "customer name", "total", "balance brought",
+                                      "balance carried", "date description", "transaction"]):
+            continue
+
+        date_match = date_re.search(line)
+        if not date_match:
+            continue
+
+        date_str = date_match.group(0)
+        rest = line[date_match.end():].strip()
+
+        # Find all numbers that look like amounts
+        amounts = amount_re.findall(rest)
+        amounts = [a for a in amounts if parse_amount(a) is not None]
+
+        if not amounts:
+            # still keep the line as description-only
+            transactions.append({
+                "Date": date_str,
+                "Period": "",
+                "Description": rest,
+                "DR Amount": None,
+                "CR Amount": None,
+                "Balance": None,
+            })
+            continue
+
+        # Heuristic: last amount is often Balance, previous ones are DR/CR
+        balance = parse_amount(amounts[-1]) if len(amounts) >= 1 else None
+        dr = None
+        cr = None
+
+        if len(amounts) >= 2:
+            # Try to decide DR vs CR
+            # Simple rule: if the word "debit" / "withdrawal" / "dr" appears → DR
+            # else treat the first amount as DR and second as CR (common layout)
+            desc_lower = rest.lower()
+            first_amt = parse_amount(amounts[0])
+            second_amt = parse_amount(amounts[1]) if len(amounts) > 1 else None
+
+            if any(w in desc_lower for w in ["debit", "withdrawal", "payment", "dr ", "charge"]):
+                dr = first_amt
+            elif any(w in desc_lower for w in ["credit", "deposit", "salary", "cr ", "transfer in"]):
+                cr = first_amt
+            else:
+                # Default: first amount = DR, second = CR (or just put in DR)
+                dr = first_amt
+                if second_amt is not None and len(amounts) > 2:
+                    cr = second_amt
+
+        # Description = everything after date minus the amount strings
+        desc = rest
+        for a in amounts:
+            desc = desc.replace(a, " ", 1)
+        desc = re.sub(r"\s+", " ", desc).strip(" -|")
+
+        transactions.append({
+            "Date": date_str,
+            "Period": "",
+            "Description": desc,
+            "DR Amount": dr,
+            "CR Amount": cr,
+            "Balance": balance,
+        })
+
+    return transactions
+
+def create_bank_statement_excel(
+    rows: List[Dict],
+    bank: str = "",
+    company_name: str = "",
+    statement_date: str = ""
+) -> bytes:
+    """Create Excel file matching the exact template columns."""
+    if not PANDAS_AVAILABLE:
+        raise ImportError("pandas and openpyxl are required. Install with: pip install pandas openpyxl")
+
+    # Build DataFrame with exact column order
+    data = []
+    for r in rows:
+        data.append({
+            "Date": r.get("Date", ""),
+            "Period": r.get("Period", ""),
+            "Description": r.get("Description", ""),
+            "DR Amount": r.get("DR Amount"),
+            "CR Amount": r.get("CR Amount"),
+            "Balance": r.get("Balance"),
+            "Bank": bank,
+            "Company name": company_name,
+            "statement date": statement_date,
+        })
+
+    df = pd.DataFrame(data, columns=[
+        "Date", "Period", "Description", "DR Amount", "CR Amount",
+        "Balance", "Bank", "Company name", "statement date"
+    ])
+
+    # Create workbook with nice formatting
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Bank Statement"
+
+    # Header style
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="2F5496", end_color="2F5496", fill_type="solid")
+    thin_border = Border(
+        left=Side(style='thin'),
+        right=Side(style='thin'),
+        top=Side(style='thin'),
+        bottom=Side(style='thin')
+    )
+    center_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # Write header
+    headers = list(df.columns)
+    for col_idx, header in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col_idx, value=header)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = center_align
+        cell.border = thin_border
+
+    # Write data
+    for row_idx, row in enumerate(df.itertuples(index=False), 2):
+        for col_idx, value in enumerate(row, 1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell.border = thin_border
+            if col_idx in (4, 5, 6):  # amount columns
+                cell.number_format = '#,##0.00'
+                cell.alignment = Alignment(horizontal="right")
+            else:
+                cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+    # Column widths
+    col_widths = {
+        "A": 14,   # Date
+        "B": 12,   # Period
+        "C": 45,   # Description
+        "D": 14,   # DR
+        "E": 14,   # CR
+        "F": 14,   # Balance
+        "G": 16,   # Bank
+        "H": 22,   # Company name
+        "I": 16,   # statement date
+    }
+    for col, width in col_widths.items():
+        ws.column_dimensions[col].width = width
+
+    # Freeze header
+    ws.freeze_panes = "A2"
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+# ======================
 # Session State Init
 # ======================
 if "logged_in" not in st.session_state:
@@ -368,6 +591,13 @@ if "pdf_images" not in st.session_state:
     st.session_state.pdf_images = None
 if "pdf_images_name" not in st.session_state:
     st.session_state.pdf_images_name = None
+# Bank statement state
+if "bank_stmt_text" not in st.session_state:
+    st.session_state.bank_stmt_text = None
+if "bank_stmt_rows" not in st.session_state:
+    st.session_state.bank_stmt_rows = None
+if "bank_stmt_excel" not in st.session_state:
+    st.session_state.bank_stmt_excel = None
 
 # ======================
 # Sidebar - Login + Support
@@ -434,6 +664,9 @@ else:
         st.session_state.overlay_result = None
         st.session_state.pdf_images = None
         st.session_state.pdf_images_name = None
+        st.session_state.bank_stmt_text = None
+        st.session_state.bank_stmt_rows = None
+        st.session_state.bank_stmt_excel = None
         st.rerun()
 
 # Support the Writer
@@ -459,13 +692,14 @@ if not st.session_state.logged_in:
 st.title("📄 PDF Tools")
 st.markdown(f"Welcome, **{st.session_state.user_email}**!")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
     "🔗 Combine Multiple PDFs",
     "📄 Select Pages & Download",
     "🔄 Rotate Pages",
     "📝 PDF to Word",
     "✏️ Add Text / Image",
-    "🖼️ PDF to Images"
+    "🖼️ PDF to Images",
+    "🏦 Bank Statement → Excel"          # NEW TAB
 ])
 
 # =====================================================
@@ -1101,7 +1335,7 @@ with tab5:
             st.warning("Please select at least one page.")
 
 # =====================================================
-# TAB 6: PDF to Images  (NEW)
+# TAB 6: PDF to Images
 # =====================================================
 with tab6:
     st.subheader("Convert PDF Pages to Images")
@@ -1178,7 +1412,6 @@ with tab6:
                     except Exception as e:
                         st.error(f"Conversion failed: {e}")
 
-        # Show results + download
         if st.session_state.pdf_images:
             images = st.session_state.pdf_images
             original_name = st.session_state.pdf_images_name
@@ -1201,7 +1434,6 @@ with tab6:
                         key=f"dl_img_{img['page']}_{idx}"
                     )
 
-            # ZIP download
             st.markdown("---")
             zip_buffer = io.BytesIO()
             with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1221,3 +1453,155 @@ with tab6:
                 type="primary",
                 key="download_zip_images"
             )
+
+# =====================================================
+# TAB 7: Bank Statement → Excel   (NEW)
+# =====================================================
+with tab7:
+    st.subheader("🏦 Convert Bank Statement PDF to Excel")
+    st.markdown(
+        "Upload a bank statement PDF → Extract transactions → Edit the table → "
+        "Download an Excel file that matches the template columns:\n\n"
+        "`Date | Period | Description | DR Amount | CR Amount | Balance | Bank | Company name | statement date`"
+    )
+
+    if not PANDAS_AVAILABLE:
+        st.error("Missing required packages: **pandas** and **openpyxl**")
+        st.code("pip install pandas openpyxl", language="bash")
+        st.stop()
+
+    bank_file = st.file_uploader(
+        "Upload Bank Statement PDF",
+        type=["pdf"],
+        accept_multiple_files=False,
+        key="bank_stmt_uploader"
+    )
+
+    if bank_file is not None:
+        pdf_bytes = bank_file.read()
+        st.success(f"✅ Uploaded: **{bank_file.name}** ({len(pdf_bytes)/1024:.1f} KB)")
+
+        is_scanned = not has_extractable_text(pdf_bytes)
+        if is_scanned:
+            st.warning("⚠️ This appears to be a scanned / image-only PDF. OCR will be used.")
+        else:
+            st.info("✅ Text layer detected.")
+
+        with st.expander("👁️ Preview PDF", expanded=False):
+            preview_pdf(pdf_bytes, key="bank_preview", max_pages=6)
+
+        st.markdown("---")
+        st.subheader("1️⃣ Extraction Settings")
+
+        col1, col2 = st.columns(2)
+        with col1:
+            force_ocr = st.checkbox("Force OCR", value=is_scanned, key="bank_force_ocr")
+        with col2:
+            ocr_lang = st.selectbox(
+                "OCR Language",
+                options=["eng", "chi_sim", "chi_tra", "jpn", "kor", "fra", "deu", "spa"],
+                index=0,
+                key="bank_ocr_lang"
+            )
+
+        if st.button("🔍 Extract Text & Parse Transactions", type="primary", use_container_width=True):
+            with st.spinner("Extracting text and parsing transactions..."):
+                try:
+                    text = extract_text_from_pdf(pdf_bytes, force_ocr=force_ocr, ocr_lang=ocr_lang)
+                    st.session_state.bank_stmt_text = text
+                    rows = try_parse_bank_statement(text)
+                    st.session_state.bank_stmt_rows = rows
+                    st.session_state.bank_stmt_excel = None
+                    st.success(f"✅ Extracted text and found **{len(rows)}** potential transaction(s).")
+                except Exception as e:
+                    st.error(f"Extraction failed: {e}")
+
+        # Show raw text
+        if st.session_state.bank_stmt_text:
+            with st.expander("📄 View extracted text (for debugging)", expanded=False):
+                st.text_area("Raw text", value=st.session_state.bank_stmt_text, height=300, key="raw_bank_text")
+
+        # Editable table
+        if st.session_state.bank_stmt_rows is not None:
+            st.markdown("---")
+            st.subheader("2️⃣ Review & Edit Transactions")
+
+            st.info(
+                "The parser uses heuristics and may miss or mis-classify some rows. "
+                "Please review and correct the table below before exporting."
+            )
+
+            # Convert to DataFrame for editing
+            df = pd.DataFrame(st.session_state.bank_stmt_rows)
+            # Ensure all expected columns exist
+            for col in ["Date", "Period", "Description", "DR Amount", "CR Amount", "Balance"]:
+                if col not in df.columns:
+                    df[col] = None
+
+            edited_df = st.data_editor(
+                df[["Date", "Period", "Description", "DR Amount", "CR Amount", "Balance"]],
+                num_rows="dynamic",
+                use_container_width=True,
+                key="bank_editor",
+                column_config={
+                    "DR Amount": st.column_config.NumberColumn("DR Amount", format="%.2f"),
+                    "CR Amount": st.column_config.NumberColumn("CR Amount", format="%.2f"),
+                    "Balance": st.column_config.NumberColumn("Balance", format="%.2f"),
+                }
+            )
+
+            st.markdown("---")
+            st.subheader("3️⃣ Meta Information")
+
+            col_a, col_b, col_c = st.columns(3)
+            with col_a:
+                bank_name = st.text_input("Bank", value="", placeholder="e.g. HSBC, Chase, DBS", key="meta_bank")
+            with col_b:
+                company_name = st.text_input("Company name", value="", placeholder="Account holder / company", key="meta_company")
+            with col_c:
+                stmt_date = st.text_input("Statement date", value="", placeholder="e.g. 2024-11-30", key="meta_stmt_date")
+
+            st.markdown("---")
+            st.subheader("4️⃣ Export to Excel")
+
+            if st.button("📊 Generate Excel File", type="primary", use_container_width=True):
+                with st.spinner("Creating Excel..."):
+                    try:
+                        # Convert edited dataframe back to list of dicts
+                        rows = edited_df.to_dict(orient="records")
+                        excel_bytes = create_bank_statement_excel(
+                            rows=rows,
+                            bank=bank_name.strip(),
+                            company_name=company_name.strip(),
+                            statement_date=stmt_date.strip()
+                        )
+                        st.session_state.bank_stmt_excel = excel_bytes
+                        st.success("✅ Excel file ready!")
+                    except Exception as e:
+                        st.error(f"Failed to create Excel: {e}")
+
+            if st.session_state.bank_stmt_excel is not None:
+                original_name = bank_file.name
+                if original_name.lower().endswith(".pdf"):
+                    original_name = original_name[:-4]
+                default_xlsx = f"{original_name}_bank_statement.xlsx"
+
+                custom_xlsx = st.text_input(
+                    "Excel file name",
+                    value=default_xlsx,
+                    key="bank_xlsx_name"
+                )
+                if not custom_xlsx.lower().endswith(".xlsx"):
+                    custom_xlsx += ".xlsx"
+
+                st.download_button(
+                    label="📥 Download Excel Bank Statement",
+                    data=st.session_state.bank_stmt_excel,
+                    file_name=custom_xlsx,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                    type="primary",
+                    key="download_bank_excel"
+                )
+                st.caption(f"File size: {len(st.session_state.bank_stmt_excel) / 1024:.1f} KB")
+                st.caption("Columns: Date • Period • Description • DR Amount • CR Amount • Balance • Bank • Company name • statement date")
