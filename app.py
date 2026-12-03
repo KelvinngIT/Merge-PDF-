@@ -191,7 +191,7 @@ def preview_and_edit_pdf(pdf_bytes: bytes, key: str = "pdf_edit", max_pages: int
         import pypdfium2 as pdfium
         from PIL import Image
     except ImportError as e:
-        st.error(f"Missing package: {e reg}")
+        st.error(f"Missing package: {e}")
         st.code("pip install pypdfium2 Pillow")
         return None
     try:
